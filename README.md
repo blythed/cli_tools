@@ -9,3 +9,31 @@ Then:
 ```
 catgpt my_package/my_module/*.py my_package/my_other_module/something.py
 ```
+
+## `issue-watch`
+
+`issue-watch` shows a desktop notification for each new event on your GitHub issues and PRs.
+It is for macOS. It needs the [`gh`](https://cli.github.com) CLI, logged in, and Python 3.
+With `brew install terminal-notifier`, a click on a notification opens the event in the browser.
+
+One pass reads:
+
+- the issues and PRs that are assigned to you
+- the issues and PRs that mention you
+- your own PRs
+
+It notifies on a new issue or PR, a comment, a review, a close or a merge, and a CI result
+of your open PRs. It ignores a comment of your own account, unless the comment starts
+with 🤖. Thus you get the comments that an agent posts with your account.
+
+```
+issue-watch                          # one pass
+issue-watch --repo owner/name        # only this repository; give the option again for more
+issue-watch --dry-run --since 2h     # print the events of the last 2 hours, change nothing
+issue-watch install --interval 120   # run a pass every 120 seconds, from login (launchd)
+issue-watch uninstall
+```
+
+The first pass shows nothing. It records the start time, and later passes show the events
+after it. The state is in `~/.cache/issue-watch/state.json`, and the log of the launchd
+runs is in `~/Library/Logs/issue-watch.log`.

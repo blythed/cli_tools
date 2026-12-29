@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Show a desktop notification for each new event on your GitHub issues and PRs.
+
+One pass reads the issues assigned to you, the issues and PRs that mention you,
+and your own PRs. It needs the `gh` CLI, logged in.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+STATE = Path.home() / ".cache" / "issue-watch" / "state.json"
+LABEL = "issue-watch"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+LOG = Path.home() / "Library" / "Logs" / "issue-watch.log"
+MARGIN = dt.timedelta(minutes=15)
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+QUERY = """
+query($q0: String!, $q1: String!, $q2: String!, $q3: String!) {
+  viewer { login }
+  s0: search(query: $q0, type: ISSUE, first: 50) { nodes { ...I ...P } }
+  s1: search(query: $q1, type: ISSUE, first: 50) { nodes { ...I ...P } }
+  s2: search(query: $q2, type: ISSUE, first: 50) { nodes { ...I ...P } }
+  s3: search(query: $q3, type: ISSUE, first: 50) { nodes { ...I ...P } }
+}
+fragment C on IssueCommentConnection {
+  nodes { databaseId url createdAt body author { login } }
+}
+fragment I on Issue {
+  url number title state createdAt closedAt
+  repository { nameWithOwner }
+  comments(last: 30) { ...C }
+}
+fragment P on PullRequest {
+  url number title state createdAt closedAt
+  repository { nameWithOwner }
+  comments(last: 30) { ...C }
+  reviews(last: 20) { nodes { databaseId url submittedAt state body author { login } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+}
+"""
+
+
+def gh(*args):
+    out = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"gh {args[0]} failed: {out.stderr.strip()}")
+    return out.stdout
+
+
+def fetch(login, repos, since):
+    scope = " ".join(f"repo:{r}" for r in repos)
+    queries = [
+        f"{scope} assignee:{login} updated:>={since}",
+        f"{scope} mentions:{login} updated:>={since}",
+        f"{scope} is:pr author:{login} updated:>={since}",
+        f"{scope} is:pr is:open author:{login} sort:updated-desc",
+    ]
+    args = ["api", "graphql", "-f", f"query={QUERY}"]
+    for i, q in enumerate(queries):
+        args += ["-f", f"q{i}={q}"]
+    data = json.loads(gh(*args))["data"]
+    items = {}
+    for key in ("s0", "s1", "s2", "s3"):
+        for node in data[key]["nodes"]:
+            if node:
+                items[node["url"]] = node
+    return list(items.values())
+
+
+def first_line(body):
+    for line in (body or "").splitlines():
+        line = re.sub(r"[*_`#>]", "", line).strip()
+        if line:
+            return line[:200]
+    return ""
+
+
+def events_of(item, login, marker, ci):
+    """Give (key, time, kind, text, url) for each event of one issue or PR."""
+    is_pr = "/pull/" in item["url"]
+    what = "PR" if is_pr else "issue"
+
+    def wanted(node):
+        author = (node.get("author") or {}).get("login")
+        return author != login or (node.get("body") or "").startswith(marker)
+
+    def who(node):
+        return (node.get("author") or {}).get("login") or "ghost"
+
+    yield (f"new:{item['url']}", item["createdAt"], f"new {what}", "", item["url"])
+    if item["closedAt"]:
+        kind = f"{what} {item['state'].lower()}"
+        yield (f"end:{item['url']}:{item['closedAt']}", item["closedAt"], kind, "", item["url"])
+    for c in item["comments"]["nodes"]:
+        if wanted(c):
+            text = first_line(c["body"])
+            yield (f"c{c['databaseId']}", c["createdAt"], f"comment by {who(c)}", text, c["url"])
+    for r in (item.get("reviews") or {}).get("nodes", []):
+        if r["state"] != "PENDING" and wanted(r):
+            kind = f"review by {who(r)}: {r['state'].lower().replace('_', ' ')}"
+            yield (f"r{r['databaseId']}", r["submittedAt"], kind, first_line(r["body"]), r["url"])
+    if is_pr:
+        commit = item["commits"]["nodes"][0]["commit"] if item["commits"]["nodes"] else {}
+        now = (commit.get("statusCheckRollup") or {}).get("state")
+        before = ci.get(item["url"])
+        if item["state"] != "OPEN":
+            ci.pop(item["url"], None)
+        elif now:
+            ci[item["url"]] = now
+            if now != before and now in ("SUCCESS", "FAILURE", "ERROR"):
+                when = None if before else item["createdAt"]
+                yield (f"ci:{item['url']}:{now}", when, f"CI {now.lower()}", "", item["url"] + "/checks")
+
+
+def notify(title, subtitle, message, url):
+    tn = shutil.which("terminal-notifier")
+    if tn:
+        safe = [("\\" + s) if s[:1] in "[-<" else s for s in (title, subtitle, message or " ")]
+        cmd = [tn, "-title", safe[0], "-subtitle", safe[1], "-message", safe[2]]
+        cmd += ["-open", url, "-group", url, "-sound", "default"]
+    else:
+        script = (
+            "on run argv\n"
+            "display notification (item 3 of argv) with title (item 1 of argv) "
+            "subtitle (item 2 of argv)\n"
+            "end run"
+        )
+        cmd = ["osascript", "-e", script, title, subtitle, message or " "]
+    subprocess.run(cmd, capture_output=True)
+
+
+def parse_since(text):
+    m = re.fullmatch(r"(\d+)([mhd])", text)
+    if not m:
+        return text
+    unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
+    then = dt.datetime.now(dt.timezone.utc) - dt.timedelta(**{unit: int(m.group(1))})
+    return then.strftime(FMT)
+
+
+def run(args):
+    now = dt.datetime.now(dt.timezone.utc).strftime(FMT)
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    if not state.get("login"):
+        state["login"] = gh("api", "user", "--jq", ".login").strip()
+    state.setdefault("floor", now)
+    state.setdefault("since", now)
+    state.setdefault("seen", {})
+    state.setdefault("ci", {})
+    if args.since:
+        state = {**state, "floor": parse_since(args.since), "since": parse_since(args.since)}
+        state["seen"] = {}
+
+    lagged = dt.datetime.strptime(state["since"], FMT) - MARGIN
+    cutoff = max(state["floor"], lagged.strftime(FMT))
+    count = 0
+    for item in fetch(state["login"], args.repo, lagged.strftime(FMT)):
+        title = f"{item['repository']['nameWithOwner']}#{item['number']} {item['title']}"[:120]
+        for key, when, kind, text, url in events_of(item, state["login"], args.marker, state["ci"]):
+            if key in state["seen"] or (when is not None and when <= cutoff):
+                continue
+            state["seen"][key] = when or now
+            count += 1
+            print(f"{when or now}  {title}  |  {kind}  |  {text}  |  {url}", flush=True)
+            if not args.dry_run:
+                notify(title, kind, text, url)
+
+    if args.dry_run or args.since:
+        return
+    state["since"] = now
+    keep = (dt.datetime.strptime(now, FMT) - 2 * MARGIN).strftime(FMT)
+    state["seen"] = {k: t for k, t in state["seen"].items() if t > keep}
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(STATE)
+
+
+def install(args):
+    path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])
+    program = [str(Path(__file__).resolve()), "--marker", args.marker]
+    for repo in args.repo:
+        program += ["--repo", repo]
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": program,
+        "StartInterval": args.interval,
+        "RunAtLoad": True,
+        "EnvironmentVariables": {"PATH": path},
+        "StandardOutPath": str(LOG),
+        "StandardErrorPath": str(LOG),
+    }
+    uninstall(args, quiet=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps(plist))
+    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST)], check=True)
+    print(f"Installed {PLIST}. It runs every {args.interval} s. The log is {LOG}.")
+
+
+def uninstall(args, quiet=False):
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    if PLIST.exists():
+        PLIST.unlink()
+    if not quiet:
+        print(f"Removed {PLIST}.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", nargs="?", default="run", choices=["run", "install", "uninstall"])
+    p.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
+                   help="Read only this repository. Give the option again for each repository. Default: all.")
+    p.add_argument("--marker", default="🤖",
+                   help="A comment of your own account counts only when it starts with this text.")
+    p.add_argument("--since", metavar="TIME",
+                   help="Show the events since this time again, for example 2h or 2026-01-31T08:00:00Z. "
+                        "The saved state does not change.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Print the events. Send no notification and do not save the state.")
+    p.add_argument("--interval", type=int, default=120, help="Seconds between two passes, for install.")
+    args = p.parse_args()
+    {"run": run, "install": install, "uninstall": uninstall}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
