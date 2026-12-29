@@ -22,12 +22,17 @@ One pass reads:
 - the issues and PRs that mention you
 - your own PRs
 
-It notifies on a new issue or PR, a comment, a review, a close or a merge, and a CI result
-of your open PRs. It ignores a comment of your own account, unless the comment starts
-with 🤖. Thus you get the comments that an agent posts with your account.
+It notifies on each comment and each review that contains 🤖. Thus you get the comments
+that an agent posts, also when the agent posts with your account. With `--all`, it
+notifies also on a comment or a review of a different account, a new issue or PR, a close
+or a merge, and a CI result of your open PRs.
+
+A notification stays until you click it only when the alert style of `terminal-notifier`
+is "Persistent" (System Settings → Notifications). A click opens the event on GitHub.
 
 ```
 issue-watch                          # one pass
+issue-watch --all                    # all events, not only the 🤖 comments
 issue-watch --repo owner/name        # only this repository; give the option again for more
 issue-watch --dry-run --since 2h     # print the events of the last 2 hours, change nothing
 issue-watch install --interval 120   # run a pass every 120 seconds, from login (launchd)

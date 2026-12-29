@@ -84,20 +84,23 @@ def first_line(body):
     return ""
 
 
-def events_of(item, login, marker, ci):
+def events_of(item, login, marker, ci, everything):
     """Give (key, time, kind, text, url) for each event of one issue or PR."""
     is_pr = "/pull/" in item["url"]
     what = "PR" if is_pr else "issue"
 
     def wanted(node):
-        author = (node.get("author") or {}).get("login")
-        return author != login or (node.get("body") or "").startswith(marker)
+        body = node.get("body") or ""
+        if not everything:
+            return marker in body
+        return (node.get("author") or {}).get("login") != login or body.startswith(marker)
 
     def who(node):
         return (node.get("author") or {}).get("login") or "ghost"
 
-    yield (f"new:{item['url']}", item["createdAt"], f"new {what}", "", item["url"])
-    if item["closedAt"]:
+    if everything:
+        yield (f"new:{item['url']}", item["createdAt"], f"new {what}", "", item["url"])
+    if everything and item["closedAt"]:
         kind = f"{what} {item['state'].lower()}"
         yield (f"end:{item['url']}:{item['closedAt']}", item["closedAt"], kind, "", item["url"])
     for c in item["comments"]["nodes"]:
@@ -116,7 +119,7 @@ def events_of(item, login, marker, ci):
             ci.pop(item["url"], None)
         elif now:
             ci[item["url"]] = now
-            if now != before and now in ("SUCCESS", "FAILURE", "ERROR"):
+            if everything and now != before and now in ("SUCCESS", "FAILURE", "ERROR"):
                 when = None if before else item["createdAt"]
                 yield (f"ci:{item['url']}:{now}", when, f"CI {now.lower()}", "", item["url"] + "/checks")
 
@@ -165,7 +168,7 @@ def run(args):
     count = 0
     for item in fetch(state["login"], args.repo, lagged.strftime(FMT)):
         title = f"{item['repository']['nameWithOwner']}#{item['number']} {item['title']}"[:120]
-        for key, when, kind, text, url in events_of(item, state["login"], args.marker, state["ci"]):
+        for key, when, kind, text, url in events_of(item, state["login"], args.marker, state["ci"], args.all):
             if key in state["seen"] or (when is not None and when <= cutoff):
                 continue
             state["seen"][key] = when or now
@@ -188,6 +191,7 @@ def run(args):
 def install(args):
     path = ":".join(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])
     program = [str(Path(__file__).resolve()), "--marker", args.marker]
+    program += ["--all"] if args.all else []
     for repo in args.repo:
         program += ["--repo", repo]
     plist = {
@@ -220,7 +224,10 @@ def main():
     p.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
                    help="Read only this repository. Give the option again for each repository. Default: all.")
     p.add_argument("--marker", default="🤖",
-                   help="A comment of your own account counts only when it starts with this text.")
+                   help="Notify only on a comment or a review that contains this text.")
+    p.add_argument("--all", action="store_true",
+                   help="Notify also on a comment or a review of a different account, a new issue or PR, "
+                        "a close or a merge, and a CI result of your open PRs.")
     p.add_argument("--since", metavar="TIME",
                    help="Show the events since this time again, for example 2h or 2026-01-31T08:00:00Z. "
                         "The saved state does not change.")
