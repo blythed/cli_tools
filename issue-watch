@@ -124,7 +124,28 @@ def events_of(item, login, marker, ci, everything):
                 yield (f"ci:{item['url']}:{now}", when, f"CI {now.lower()}", "", item["url"] + "/checks")
 
 
+def popup():
+    """Give the path of the compiled popup helper, or None without a Swift compiler."""
+    source = Path(__file__).resolve().with_name("issue-watch-popup.swift")
+    binary = STATE.with_name("popup")
+    if binary.exists() and binary.stat().st_mtime >= source.stat().st_mtime:
+        return binary
+    if not shutil.which("swiftc"):
+        return None
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["swiftc", "-O", "-swift-version", "5", "-o", str(binary), str(source)]
+    built = subprocess.run(cmd, capture_output=True, text=True)
+    if built.returncode != 0:
+        sys.exit(f"swiftc failed: {built.stderr.strip()}")
+    return binary
+
+
 def notify(title, subtitle, message, url):
+    helper = popup()
+    if helper:
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        subprocess.Popen([str(helper), title, subtitle, message, url], start_new_session=True, **quiet)
+        return
     tn = shutil.which("terminal-notifier")
     if tn:
         safe = [("\\" + s) if s[:1] in "[-<" else s for s in (title, subtitle, message or " ")]
@@ -199,6 +220,7 @@ def install(args):
         "ProgramArguments": program,
         "StartInterval": args.interval,
         "RunAtLoad": True,
+        "AbandonProcessGroup": True,
         "EnvironmentVariables": {"PATH": path},
         "StandardOutPath": str(LOG),
         "StandardErrorPath": str(LOG),

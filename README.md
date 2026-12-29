@@ -14,7 +14,12 @@ catgpt my_package/my_module/*.py my_package/my_other_module/something.py
 
 `issue-watch` shows a desktop notification for each new event on your GitHub issues and PRs.
 It is for macOS. It needs the [`gh`](https://cli.github.com) CLI, logged in, and Python 3.
-With `brew install terminal-notifier`, a click on a notification opens the event in the browser.
+
+Each event shows as a small panel in the top right corner of the screen. The panel stays
+until you click it. A click opens the event on GitHub, and the ✕ closes the panel only.
+The panel is `issue-watch-popup.swift`, which must stay beside the script. The first pass
+compiles it with `swiftc`, from the Xcode command line tools. Without `swiftc`, the script
+uses `terminal-notifier`, and macOS then hides each notification after some seconds.
 
 One pass reads:
 
@@ -26,9 +31,6 @@ It notifies on each comment and each review that contains 🤖. Thus you get the
 that an agent posts, also when the agent posts with your account. With `--all`, it
 notifies also on a comment or a review of a different account, a new issue or PR, a close
 or a merge, and a CI result of your open PRs.
-
-A notification stays until you click it only when the alert style of `terminal-notifier`
-is "Persistent" (System Settings → Notifications). A click opens the event on GitHub.
 
 ```
 issue-watch                          # one pass
